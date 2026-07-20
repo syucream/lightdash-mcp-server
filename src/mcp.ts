@@ -20,6 +20,9 @@ import {
   GetMetadataRequestSchema,
   GetAnalyticsRequestSchema,
   GetUserAttributesRequestSchema,
+  ListExploresRequestSchema,
+  GetExploreRequestSchema,
+  RunQueryRequestSchema,
 } from './schemas.js';
 
 const lightdashClient = createLightdashClient(
@@ -110,6 +113,24 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         name: 'lightdash_get_user_attributes',
         description: 'Get organization user attributes',
         inputSchema: zodToJsonSchema(GetUserAttributesRequestSchema),
+      },
+      {
+        name: 'lightdash_list_explores',
+        description:
+          'List all available explores (tables) in a Lightdash project. Use this to discover explore names before calling lightdash_get_explore or lightdash_run_query.',
+        inputSchema: zodToJsonSchema(ListExploresRequestSchema),
+      },
+      {
+        name: 'lightdash_get_explore',
+        description:
+          'Get the full definition of a Lightdash explore, including all available metrics and their field IDs, and all dimensions and their field IDs. Always call this before lightdash_run_query so you know the correct field IDs to use.',
+        inputSchema: zodToJsonSchema(GetExploreRequestSchema),
+      },
+      {
+        name: 'lightdash_run_query',
+        description:
+          'Execute a metric query against a Lightdash explore and return the results. Use lightdash_list_explores to find explore names, then lightdash_get_explore to find the correct metric and dimension field IDs before calling this tool.',
+        inputSchema: zodToJsonSchema(RunQueryRequestSchema),
       },
     ],
   };
@@ -484,6 +505,167 @@ server.setRequestHandler(
               {
                 type: 'text',
                 text: JSON.stringify(data.results, null, 2),
+              },
+            ],
+          };
+        }
+        case 'lightdash_list_explores': {
+          const args = ListExploresRequestSchema.parse(request.params.arguments);
+          const { data, error } = await lightdashClient.GET(
+            '/api/v1/projects/{projectUuid}/explores',
+            {
+              params: {
+                path: {
+                  projectUuid: args.projectUuid,
+                },
+              },
+            }
+          );
+          if (error) {
+            throw new Error(
+              `Lightdash API error: ${error.error.name}, ${
+                error.error.message ?? 'no message'
+              }`
+            );
+          }
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(data.results, null, 2),
+              },
+            ],
+          };
+        }
+        case 'lightdash_get_explore': {
+          const args = GetExploreRequestSchema.parse(request.params.arguments);
+
+          const baseUrl =
+            process.env.LIGHTDASH_API_URL || 'https://app.lightdash.cloud';
+          const apiKey = process.env.LIGHTDASH_API_KEY || '';
+
+          const url = `${baseUrl}/api/v1/projects/${args.projectUuid}/explores/${args.exploreName}`;
+
+          const response = await fetch(url, {
+            headers: {
+              Authorization: `ApiKey ${apiKey}`,
+              'Content-Type': 'application/json',
+            },
+          });
+
+          if (!response.ok) {
+            const errorBody = await response.text();
+            throw new Error(
+              `Lightdash explore fetch failed (${response.status}): ${errorBody}`
+            );
+          }
+
+          const json = (await response.json()) as any;
+
+          if (json.status === 'error') {
+            throw new Error(
+              `Lightdash API error: ${json.error?.name ?? 'Unknown'}, ${
+                json.error?.message ?? 'no message'
+              }`
+            );
+          }
+
+          // Summarise the explore into a compact format so Claude gets
+          // exactly what it needs (field IDs, labels, types) without
+          // receiving the full raw explore object which can be very large.
+          const explore = json.results as any;
+          const summary = {
+            name: explore.name,
+            label: explore.label,
+            tables: Object.values(explore.tables ?? {}).map((table: any) => ({
+              name: table.name,
+              label: table.label,
+              metrics: Object.values(table.metrics ?? {}).map((m: any) => ({
+                fieldId: `${table.name}_${m.name}`,
+                label: m.label,
+                description: m.description,
+                type: m.type,
+              })),
+              dimensions: Object.values(table.dimensions ?? {}).map((d: any) => ({
+                fieldId: `${table.name}_${d.name}`,
+                label: d.label,
+                description: d.description,
+                type: d.type,
+              })),
+            })),
+          };
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(summary, null, 2),
+              },
+            ],
+          };
+        }
+        case 'lightdash_run_query': {
+          const args = RunQueryRequestSchema.parse(request.params.arguments);
+
+          const baseUrl =
+            process.env.LIGHTDASH_API_URL || 'https://app.lightdash.cloud';
+          const apiKey = process.env.LIGHTDASH_API_KEY || '';
+
+          const url = `${baseUrl}/api/v1/projects/${args.projectUuid}/explores/${args.exploreName}/runQuery`;
+
+          const body = {
+            exploreName: args.exploreName,
+            metrics: args.metrics,
+            dimensions: args.dimensions,
+            filters: args.filters ?? {
+              dimensions: { id: 'root', and: [] },
+              metrics: { id: 'root', and: [] },
+            },
+            sorts: args.sorts ?? [],
+            limit: args.limit ?? 500,
+            tableCalculations: [],
+            additionalMetrics: [],
+          };
+
+          const response = await fetch(url, {
+            method: 'POST',
+            headers: {
+              Authorization: `ApiKey ${apiKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(body),
+          });
+
+          if (!response.ok) {
+            const errorBody = await response.text();
+            throw new Error(
+              `Lightdash query failed (${response.status}): ${errorBody}`
+            );
+          }
+
+          const json = (await response.json()) as any;
+
+          if (json.status === 'error') {
+            throw new Error(
+              `Lightdash API error: ${json.error?.name ?? 'Unknown'}, ${
+                json.error?.message ?? 'no message'
+              }`
+            );
+          }
+
+          const rows = json.results?.rows ?? [];
+
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    rowCount: rows.length,
+                    rows,
+                  },
+                  null,
+                  2
+                ),
               },
             ],
           };
